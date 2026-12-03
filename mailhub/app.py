@@ -50,7 +50,7 @@ async def lifespan(app: FastAPI):
     try:
         from .config import load_config
 
-        config = load_config()
+        config = load_config(app.state.config_file)
         _core = Core(config=config, send_policy=config.send_policy)
     except ConfigError:
         _core = None
@@ -73,6 +73,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         version="0.1.22",
         lifespan=lifespan,
     )
+    app.state.config_file = config_file
 
     @app.get("/health")
     async def health():

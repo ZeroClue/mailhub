@@ -44,6 +44,7 @@ class Account:
     auth_method: str = "plain"
     oauth_scope: str = ""
     drafts_folder: str = ""
+    sent_copy: bool = True
 
 
 @dataclass(frozen=True)
@@ -179,6 +180,7 @@ def parse_config(data: dict[str, Any]) -> Config:
                 auth_method=raw_account.get("auth_method", "plain"),
                 oauth_scope=oauth_scope,
                 drafts_folder=drafts_folder,
+                sent_copy=raw_account.get("sent_copy", True),
             )
         )
 

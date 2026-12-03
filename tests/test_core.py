@@ -133,6 +133,24 @@ capabilities = ["mail"]
         )
         assert result.get("id") == "msg123"
 
+    def test_sent_copy_failure_is_nonfatal_and_audited(self, core, tmp_path):
+        core._send_policy = SendPolicy(allow_anywhere=True)
+        core._audit_path = tmp_path / "audit.jsonl"
+        core._get_adapter("gmail").send.return_value = {
+            "id": "msg123",
+            "sent_copy": False,
+            "sent_copy_error": "IMAP APPEND failed: quota",
+        }
+        result = core.send(
+            "personal", to=["test@example.com"], subject="Test", confirm=True
+        )
+        entries = [
+            json.loads(line) for line in core._audit_path.read_text().splitlines()
+        ]
+        assert result["sent_copy"] is False
+        assert entries[-1]["operation"] == "sent_copy_failed"
+        assert "quota" in entries[-1]["details"]["reason"]
+
     def test_draft_does_not_require_confirm(self, core):
         # Draft should not require confirm
         result = core.draft("personal", to=["test@example.com"], subject="Test")

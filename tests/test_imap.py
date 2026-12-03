@@ -384,6 +384,84 @@ def test_folder_status_parses_imap_status(adapter, mock_imap):
     assert result["uidvalidity"] == 123
 
 
+def test_folder_status_quotes_names_with_spaces(adapter, mock_imap):
+    adapter.folder_status("test_account", "[Gmail]/Sent Mail")
+    mock_imap.status.assert_called_once_with(
+        '"[Gmail]/Sent Mail"', "(MESSAGES UNSEEN UIDNEXT UIDVALIDITY)"
+    )
+
+
+def test_search_splits_search_criteria_without_quoting_expression(adapter, mock_imap):
+    adapter.search("test_account", "subject:[Abuse]", page_token="Sent")
+    mock_imap.select.assert_called_once_with("Sent", readonly=True)
+    mock_imap.search.assert_called_once_with(None, "SUBJECT", '"[Abuse]"')
+
+
+def test_sent_copy_appends_to_detected_sent_folder(adapter, mock_imap):
+    mock_imap.list.return_value = ("OK", [b'(\\Sent) "/" "Sent"'])
+    mock_imap.append.return_value = ("OK", [b"APPEND completed"])
+    assert (
+        adapter._append_sent_copy(
+            "test_account", b"Subject: hello\r\n\r\nbody", "<x@y>"
+        )
+        is None
+    )
+    mock_imap.append.assert_called_once()
+    assert mock_imap.append.call_args.args[0] == '"Sent"'
+    assert mock_imap.append.call_args.args[1] == "(\\Seen)"
+
+
+def test_sent_copy_append_failure_is_returned(adapter, mock_imap):
+    mock_imap.list.return_value = ("OK", [b'(\\Sent) "/" "Sent"'])
+    mock_imap.append.return_value = ("NO", [b"quota exceeded"])
+    reason = adapter._append_sent_copy("test_account", b"raw", "<x@y>")
+    assert "quota exceeded" in reason
+    mock_imap.append.assert_called_once()
+
+
+def test_gmail_sent_copy_quotes_mailbox_for_examine_and_append(adapter, mock_imap):
+    adapter._configs["test_account"] = IMAPConfig(
+        host="imap.gmail.com", username="user@gmail.com", password="password"
+    )
+    mock_imap.list.return_value = (
+        "OK",
+        [b'(\\Sent) "/" "[Gmail]/Sent Mail"'],
+    )
+    mock_imap.search.return_value = ("OK", [b""])
+    mock_imap.append.return_value = ("OK", [b"APPEND completed"])
+
+    assert adapter._append_sent_copy("test_account", b"raw", "<x@y>") is None
+
+    mock_imap.select.assert_called_once_with('"[Gmail]/Sent Mail"', readonly=True)
+    mock_imap.search.assert_called_once_with(None, "HEADER", "Message-ID", '"<x@y>"')
+    assert mock_imap.append.call_args.args[0] == '"[Gmail]/Sent Mail"'
+
+
+def test_send_skips_sent_copy_when_disabled(adapter, mock_core):
+    mock_core._config._accounts["test_account"].sent_copy = False
+    smtp = MagicMock()
+    with patch.object(adapter, "_connect_smtp", return_value=smtp):
+        with patch.object(adapter, "_append_sent_copy") as append:
+            result = adapter.send(
+                "test_account",
+                to=["recipient@example.com"],
+                cc=[],
+                bcc=[],
+                subject="A subject",
+                text_body="body",
+                html_body=None,
+                in_reply_to=None,
+                references=[],
+                confirm=True,
+            )
+    smtp.sendmail.assert_called_once()
+    sent_bytes = smtp.sendmail.call_args.args[2]
+    assert b"Message-ID:" in sent_bytes
+    assert result["sent_copy"] is False
+    assert result["sent_copy_skipped"] is True
+    append.assert_not_called()
+
+
 def test_folder_statuses_calls_status_for_each_folder(adapter, mock_imap):
     """Test folder_statuses() calls folder_status for each folder."""
     with patch.object(

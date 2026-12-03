@@ -203,6 +203,19 @@ def client(app, mock_state_path):
     return TestClient(app)
 
 
+def test_lifespan_loads_explicit_config_file(tmp_path, mock_state_path):
+    config_file = tmp_path / "alternate.toml"
+    config_file.write_text(
+        '[accounts.test]\nprovider="imap"\ncapabilities=["mail"]\n'
+        '[send_policy]\nallowlist=["allowed@example.com"]\n'
+    )
+    app = create_app(config_file)
+    with patch("mailhub.app.Core") as core_type:
+        with TestClient(app):
+            loaded = core_type.call_args.kwargs["config"]
+            assert loaded.send_policy.allowlist == ("allowed@example.com",)
+
+
 @pytest.fixture
 def auth_headers():
     """Auth headers for testing."""

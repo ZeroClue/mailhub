@@ -389,6 +389,13 @@ class Core:
                 "attachments": len(attachments) if attachments else 0,
             },
         )
+        if result.get("sent_copy") is False and not result.get("sent_copy_skipped"):
+            self._audit(
+                account,
+                "sent_copy_failed",
+                {"reason": result.get("sent_copy_error", "append failed")},
+            )
+        result.setdefault("sent_copy", True)
         return result
 
     def draft(

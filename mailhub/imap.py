@@ -7,9 +7,11 @@ import os
 import imaplib
 import base64
 import re
+import shlex
 import smtplib
 import ssl
 import time
+from email.utils import formatdate, make_msgid
 from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any, Optional
@@ -322,7 +324,7 @@ class IMAPAdapter:
         conn = self._connect_imap(config, alias)
         try:
             status, data = conn.status(
-                folder_name, "(MESSAGES UNSEEN UIDNEXT UIDVALIDITY)"
+                self._imap_quote(folder_name), "(MESSAGES UNSEEN UIDNEXT UIDVALIDITY)"
             )
             if status != "OK":
                 raise CoreError(f"Failed to get folder status: {data}")
@@ -612,14 +614,16 @@ class IMAPAdapter:
             imap_query = self._parse_search_query(query)
 
             try:
-                status, data = conn.search(None, imap_query)
+                status, data = conn.search(None, *self._search_args(imap_query))
                 if status != "OK":
                     # Some IMAP servers don't support HAS attachment - fall back to body search
                     if "HAS attachment" in imap_query:
                         fallback_query = imap_query.replace(
                             "HAS attachment", 'BODY "attachment"'
                         )
-                        status, data = conn.search(None, fallback_query)
+                        status, data = conn.search(
+                            None, *self._search_args(fallback_query)
+                        )
                         if status != "OK":
                             raise CoreError(f"Search failed: {data}")
                     else:
@@ -630,7 +634,7 @@ class IMAPAdapter:
                     fallback_query = imap_query.replace(
                         "HAS attachment", 'BODY "attachment"'
                     )
-                    status, data = conn.search(None, fallback_query)
+                    status, data = conn.search(None, *self._search_args(fallback_query))
                     if status != "OK":
                         raise CoreError(f"Search failed: {data}")
                 else:
@@ -686,6 +690,35 @@ class IMAPAdapter:
             return date_str.upper()
         # Default: return as-is
         return date_str
+
+    @staticmethod
+    def _imap_quote(value: str) -> str:
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    @staticmethod
+    def _search_args(query: str) -> list[str]:
+        """Split IMAP criteria so imaplib does not quote the entire SEARCH expression."""
+        tokens = shlex.split(query)
+        string_criteria = {
+            "FROM",
+            "TO",
+            "CC",
+            "BCC",
+            "SUBJECT",
+            "BODY",
+            "TEXT",
+            "HEADER",
+        }
+        result = []
+        quote_next = False
+        for token in tokens:
+            if quote_next:
+                result.append(IMAPAdapter._imap_quote(token))
+                quote_next = False
+            else:
+                result.append(token)
+                quote_next = token.upper() in string_criteria
+        return result
 
     def _parse_search_query(self, query: str) -> str:
         """Convert simple query to IMAP SEARCH criteria.
@@ -836,6 +869,8 @@ class IMAPAdapter:
             msg["In-Reply-To"] = in_reply_to
         if references:
             msg["References"] = " ".join(references)
+        msg["Date"] = formatdate(localtime=True)
+        msg["Message-ID"] = make_msgid()
 
         # Handle attachments - use multipart/mixed
         if attachments:
@@ -876,17 +911,75 @@ class IMAPAdapter:
 
         all_recipients = to + cc + bcc
 
+        msg_bytes = msg.as_bytes()
         conn = self._connect_smtp(config, alias)
         try:
-            conn.send_message(
-                msg, from_addr=config.get_smtp_username(), to_addrs=all_recipients
-            )
-            return {"id": "sent", "status": "sent"}
+            conn.sendmail(config.get_smtp_username(), all_recipients, msg_bytes)
         finally:
             try:
                 conn.quit()
             except Exception:
                 pass
+        result = {"id": msg.get("Message-ID", "sent").strip("<>"), "status": "sent"}
+        account = self._core._config.account(alias)
+        if getattr(account, "sent_copy", True) is False:
+            result["sent_copy"] = False
+            result["sent_copy_skipped"] = True
+            return result
+        sent_copy_error = self._append_sent_copy(
+            alias, msg_bytes, msg.get("Message-ID")
+        )
+        result["sent_copy"] = sent_copy_error is None
+        if sent_copy_error:
+            result["sent_copy_error"] = sent_copy_error
+        return result
+
+    def _append_sent_copy(
+        self, alias: str, msg_bytes: bytes, message_id: str
+    ) -> str | None:
+        """Append the submitted bytes to the detected Sent folder; return failure reason."""
+        config = self._get_config(alias)
+        conn = None
+        try:
+            conn = self._connect_imap(config, alias)
+            folders = self._special_use_folders_for_connection(alias, conn)
+            sent_folder = folders.get("sent")
+            is_gmail = "gmail" in config.host.casefold()
+            if not sent_folder and is_gmail:
+                # Gmail saves SMTP submissions itself; avoid creating a second copy.
+                return None
+            if not sent_folder:
+                sent_folder = "Sent"
+                status, data = conn.create(sent_folder)
+                if status != "OK":
+                    return f"could not create Sent folder: {data}"
+                self._special_folders_cache.pop(alias, None)
+            if is_gmail:
+                quoted_sent_folder = self._imap_quote(sent_folder)
+                status, _ = conn.select(quoted_sent_folder, readonly=True)
+                if status == "OK":
+                    status, data = conn.search(
+                        None, "HEADER", "Message-ID", self._imap_quote(message_id)
+                    )
+                    if status == "OK" and data and data[0]:
+                        return None
+            status, data = conn.append(
+                self._imap_quote(sent_folder),
+                "(\\Seen)",
+                imaplib.Time2Internaldate(time.time()),
+                msg_bytes,
+            )
+            if status != "OK":
+                return f"IMAP APPEND failed: {data}"
+            return None
+        except Exception as error:
+            return f"{type(error).__name__}: {error}"
+        finally:
+            if conn is not None:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
 
     def draft(
         self,

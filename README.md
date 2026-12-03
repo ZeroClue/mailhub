@@ -43,6 +43,9 @@ mailhub doctor
 # Start REST server (localhost only) - auto-generates auth tokens
 mailhub serve
 
+# Install the REST server dependencies when using uvx
+uvx --with fastapi --with uvicorn --from zc-mailhub mailhub serve
+
 # Or run MCP server (read-only by default)
 mailhub mcp --mode ro
 # Or full mode for mutations

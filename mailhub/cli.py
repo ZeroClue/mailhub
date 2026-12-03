@@ -923,9 +923,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1 if failed else 0
 
     if args.command == "serve":
-        from .app import run_server
+        try:
+            from .app import run_server
+        except ModuleNotFoundError as error:
+            if error.name == "fastapi" or error.name == "uvicorn":
+                raise SystemExit(
+                    "mailhub serve requires the serve extra; install with "
+                    "'uvx --with fastapi --with uvicorn --from zc-mailhub mailhub serve'"
+                ) from error
+            raise
 
-        run_server(args.config, host=args.host, port=args.port)
+        try:
+            run_server(args.config, host=args.host, port=args.port)
+        except ModuleNotFoundError as error:
+            if error.name == "fastapi" or error.name == "uvicorn":
+                raise SystemExit(
+                    "mailhub serve requires the serve extra; install with "
+                    "'uvx --with fastapi --with uvicorn --from zc-mailhub mailhub serve'"
+                ) from error
+            raise
         return 0
 
     if args.command == "mcp":

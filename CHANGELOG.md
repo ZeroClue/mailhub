@@ -1,3 +1,15 @@
+## [0.1.26] - 2026-12-03
+
+### Added
+- **Sent-copy on send** — After a successful SMTP send, the exact RFC-822 message is APPENDed to the sender's detected Sent folder with `\Seen` and send-time; Gmail accounts dedupe via quoted Message-ID lookup; per-account `sent_copy` toggle (default on); APPEND failures are non-fatal and reported in the response and audit log. Regression test included for quoted mailbox names (`[Gmail]/Sent Mail`).
+- **serve extra** — `pyproject.toml` optional dependencies (`fastapi`, `uvicorn`, `pydantic`, `pydantic-settings`) so `mailhub serve` works or fails with a clear install instruction.
+
+### Fixed
+- **`mailhub serve --config`** — The config file path now threads into startup (lifespan previously ignored it and always loaded the default path).
+- **IMAP mailbox quoting** — EXAMINE, APPEND, STATUS, and SEARCH use properly quoted mailbox names (live-verified against Gmail `[Gmail]/Sent Mail` and Dovecot `Sent`).
+- **MCP `max_results`** — Integer-typed in the schema (previously string-typed, crashed on use).
+- **SEARCH criteria** — Sent as separate IMAP arguments so non-INBOX searches handle values like `[Abuse]`.
+
 ## [0.1.25] - 2026-11-01
 
 ### Fixed

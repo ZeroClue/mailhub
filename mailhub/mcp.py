@@ -546,7 +546,12 @@ def create_server(*, mode="ro", config_file=None):
         @server.tool(
             name="mailhub_search", description="Search messages in an account."
         )
-        def mailhub_search_tool(account, query, max_results=50, page_token=None):
+        def mailhub_search_tool(
+            account: str,
+            query: str,
+            max_results: int = 50,
+            page_token: str | None = None,
+        ):
             c = get_core()
             return c.search(
                 account, query, max_results=max_results, page_token=page_token
