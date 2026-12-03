@@ -1,3 +1,8 @@
+## [0.1.27] - 2026-12-03
+
+### Fixed
+- **MCP send policy** — The MCP server now applies the `[send_policy]` allowlist; the config value was parsed but never passed to `Core`.
+
 ## [0.1.26] - 2026-12-03
 
 ### Added

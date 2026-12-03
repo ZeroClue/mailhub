@@ -512,7 +512,8 @@ def create_server(*, mode="ro", config_file=None):
         from .core import Core
         from .config import load_config
 
-        core = Core(config=load_config(config_file))
+        config = load_config(config_file)
+        core = Core(config=config, send_policy=config.send_policy)
     except Exception:
         core = None
 

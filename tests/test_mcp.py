@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from unittest.mock import MagicMock
 
-from mailhub.core import Core
+from mailhub.core import Core, SendDenied
 from mailhub import mcp
 from mailhub.mcp import FULL_TOOL_NAMES, READ_ONLY_TOOL_NAMES, create_server
 
@@ -23,6 +23,40 @@ def test_full_mode_registers_mutation_tools():
 
     registered = set(server._tool_manager._tools)
     assert registered == set(FULL_TOOL_NAMES)
+
+
+def test_create_server_send_handler_applies_configured_allowlist(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        '[accounts.personal]\nprovider = "imap"\ncapabilities = ["mail"]\n'
+        '[send_policy]\nallowlist = ["allowed@example.com"]\n'
+    )
+    monkeypatch.setitem(mcp._core_holder, "core", None)
+    server = create_server(mode="full", config_file=config_file)
+    core = mcp.get_core()
+    core._audit_path = tmp_path / "audit.jsonl"
+    adapter = MagicMock()
+    adapter.send.return_value = {"id": "message-id", "status": "sent"}
+    monkeypatch.setattr(core, "_get_adapter", lambda provider: adapter)
+    send_handler = server._tool_manager._tools["mailhub_send"].fn
+
+    result = send_handler(
+        account="personal",
+        to=["allowed@example.com"],
+        subject="Allowed",
+        confirm=True,
+    )
+    assert result["status"] == "sent"
+    adapter.send.assert_called_once()
+
+    with pytest.raises(SendDenied, match="recipient not in allowlist"):
+        send_handler(
+            account="personal",
+            to=["denied@example.com"],
+            subject="Denied",
+            confirm=True,
+        )
+    adapter.send.assert_called_once()
 
 
 def test_invalid_mode_is_rejected():
