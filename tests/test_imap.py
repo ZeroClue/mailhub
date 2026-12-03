@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+import socket
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -389,6 +392,69 @@ def test_folder_status_quotes_names_with_spaces(adapter, mock_imap):
     mock_imap.status.assert_called_once_with(
         '"[Gmail]/Sent Mail"', "(MESSAGES UNSEEN UIDNEXT UIDVALIDITY)"
     )
+
+
+def test_imap_timeout_defaults_to_30_and_can_be_overridden(adapter, mock_core):
+    assert adapter._get_config("test_account").timeout == 30
+    adapter._configs.clear()
+    mock_core._config._raw["accounts"]["test_account"]["imap_timeout"] = 7
+    assert adapter._get_config("test_account").timeout == 7
+
+
+def test_imap_search_times_out_when_server_stalls_on_select(adapter, mock_core):
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    select_received = threading.Event()
+    release_server = threading.Event()
+    commands = []
+    account_raw = mock_core._config._raw["accounts"]["test_account"]
+    account_raw.update(
+        {
+            "imap_host": "127.0.0.1",
+            "imap_port": port,
+            "imap_use_ssl": False,
+            "imap_use_starttls": False,
+            "imap_timeout": 0.15,
+        }
+    )
+
+    def stalled_server():
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(1)
+                conn.sendall(b"* OK test IMAP server ready\r\n")
+                stream = conn.makefile("rb")
+                while line := stream.readline():
+                    commands.append(line)
+                    tag, command, *_ = line.split()
+                    if command == b"CAPABILITY":
+                        conn.sendall(
+                            b"* CAPABILITY IMAP4rev1\r\n" + tag + b" OK capability\r\n"
+                        )
+                    elif command == b"LOGIN":
+                        conn.sendall(tag + b" OK login\r\n")
+                    elif command in (b"SELECT", b"EXAMINE"):
+                        select_received.set()
+                        release_server.wait(1)
+                        return
+        finally:
+            listener.close()
+
+    server_thread = threading.Thread(target=stalled_server, daemon=True)
+    server_thread.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(socket.timeout):
+            adapter.search("test_account", "cloud.co.za")
+        elapsed = time.monotonic() - started
+        assert select_received.is_set(), commands
+        assert elapsed < 1
+    finally:
+        release_server.set()
+        server_thread.join(timeout=1)
 
 
 def test_search_splits_search_criteria_without_quoting_expression(adapter, mock_imap):

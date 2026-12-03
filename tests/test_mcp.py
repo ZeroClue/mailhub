@@ -25,6 +25,28 @@ def test_full_mode_registers_mutation_tools():
     assert registered == set(FULL_TOOL_NAMES)
 
 
+def test_bridge_search_call_uses_zeroclue_gmail_inbox(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        '[accounts.zeroclue_gmail]\nprovider = "imap"\ncapabilities = ["mail"]\n'
+    )
+    monkeypatch.setitem(mcp._core_holder, "core", None)
+    server = create_server(mode="full", config_file=config_file)
+    core = mcp.get_core()
+    adapter = MagicMock()
+    adapter.search.return_value = {"messages": [], "next_page_token": None}
+    monkeypatch.setattr(core, "_get_adapter", lambda provider: adapter)
+
+    result = server._tool_manager._tools["mailhub_search"].fn(
+        account="zeroclue_gmail", query="cloud.co.za", page_token="INBOX"
+    )
+
+    assert result == {"messages": [], "next_page_token": None}
+    adapter.search.assert_called_once_with(
+        "zeroclue_gmail", "cloud.co.za", max_results=50, page_token="INBOX"
+    )
+
+
 def test_create_server_send_handler_applies_configured_allowlist(tmp_path, monkeypatch):
     config_file = tmp_path / "config.toml"
     config_file.write_text(

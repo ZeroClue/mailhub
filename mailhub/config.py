@@ -234,6 +234,7 @@ CONFIG_TEMPLATE = """# Mailhub account registry.
 # client_secret = "app-password"
 # imap_host = "imap.example.com"
 # imap_port = 993
+# imap_timeout = 30  # per-connection IMAP socket timeout, in seconds
 # imap_username = "user@example.com"
 # imap_password = "your-password"
 # imap_use_ssl = true

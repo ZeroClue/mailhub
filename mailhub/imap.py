@@ -6,6 +6,7 @@ import email
 import os
 import imaplib
 import base64
+import math
 import re
 import shlex
 import smtplib
@@ -54,7 +55,7 @@ class IMAPConfig:
     password: str = ""  # can be app password or regular password
     use_ssl: bool = True
     use_starttls: bool = False
-    timeout: int = 30
+    timeout: float = 30.0
 
     # SMTP settings (optional, defaults to IMAP settings)
     smtp_host: Optional[str] = None
@@ -112,6 +113,14 @@ class IMAPAdapter:
 
             # Merge: per-account settings override global
             raw = {**global_raw, **account_raw}
+            timeout = raw.get("imap_timeout", 30)
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout)
+                or timeout <= 0
+            ):
+                raise CoreError("imap_timeout must be a positive number of seconds")
             auth_method = raw.get("auth_method", raw.get("imap_auth_method", "plain"))
             if auth_method == "oauth2":
                 username = raw.get("imap_username") or account.email or ""
@@ -123,6 +132,7 @@ class IMAPAdapter:
             self._configs[alias] = IMAPConfig(
                 host=raw.get("host", raw.get("imap_host", "imap.gmail.com")),
                 port=raw.get("port", raw.get("imap_port", 993)),
+                timeout=float(timeout),
                 username=username,
                 password=creds.client_secret
                 or creds.refresh_token
@@ -303,7 +313,6 @@ class IMAPAdapter:
     def folders(self, alias: str) -> list[dict[str, Any]]:
         """List IMAP folders."""
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         try:
             status, folders = conn.list()
@@ -320,7 +329,6 @@ class IMAPAdapter:
     def folder_status(self, alias: str, folder_name: str) -> dict[str, Any]:
         """Get folder status (message counts, unseen, etc.) via IMAP STATUS."""
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         try:
             status, data = conn.status(
@@ -363,7 +371,6 @@ class IMAPAdapter:
         if alias in self._special_folders_cache:
             return dict(self._special_folders_cache[alias])
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         try:
             return self._special_use_folders_for_connection(alias, conn)
@@ -470,7 +477,6 @@ class IMAPAdapter:
             return {"error": "No flags specified"}
 
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         results = []
         try:
@@ -550,7 +556,6 @@ class IMAPAdapter:
     ) -> dict[str, Any]:
         """Move multiple messages to a folder."""
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         results = []
         try:
@@ -603,7 +608,6 @@ class IMAPAdapter:
     ) -> dict[str, Any]:
         """Search messages using IMAP SEARCH."""
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         try:
             folder = page_token or "INBOX"
@@ -804,7 +808,6 @@ class IMAPAdapter:
     def get(self, alias: str, message_id: str) -> dict[str, Any]:
         """Get a message by ID."""
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         try:
             # Search across common folders since we don't know which folder the message is in
@@ -1072,7 +1075,6 @@ class IMAPAdapter:
     def move(self, alias: str, message_id: str, destination: str) -> dict[str, Any]:
         """Move message to folder."""
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         try:
             # Search across common folders since we don't know which folder the message is in
@@ -1111,7 +1113,6 @@ class IMAPAdapter:
     def create_folder(self, alias: str, folder_name: str) -> dict[str, Any]:
         """Create a new IMAP folder."""
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         try:
             status, data = conn.create(folder_name)
@@ -1127,7 +1128,6 @@ class IMAPAdapter:
     def delete_folder(self, alias: str, folder_name: str) -> dict[str, Any]:
         """Delete an IMAP folder."""
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         try:
             status, data = conn.delete(folder_name)
@@ -1143,7 +1143,6 @@ class IMAPAdapter:
     def rename_folder(self, alias: str, old_name: str, new_name: str) -> dict[str, Any]:
         """Rename an IMAP folder."""
         config = self._get_config(alias)
-        config.timeout = 30
         conn = self._connect_imap(config, alias)
         try:
             status, data = conn.rename(old_name, new_name)

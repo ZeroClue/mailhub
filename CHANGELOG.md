@@ -1,3 +1,8 @@
+## [0.1.28] - 2026-12-03
+
+### Added
+- **Bounded IMAP operation timeouts** — IMAP socket operations use a 30-second default timeout, overridable per account with `imap_timeout`; a stalled-operation regression test verifies the socket times out.
+
 ## [0.1.27] - 2026-12-03
 
 ### Fixed
