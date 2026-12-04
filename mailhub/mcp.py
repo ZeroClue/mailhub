@@ -802,4 +802,10 @@ def create_server(*, mode="ro", config_file=None):
 
 def run_stdio(*, mode="ro", config_file=None):
     """Run the Mailhub MCP server over stdio."""
-    create_server(mode=mode, config_file=config_file).run(transport="stdio")
+    try:
+        create_server(mode=mode, config_file=config_file).run(transport="stdio")
+    finally:
+        core = _core_holder["core"]
+        if core is not None:
+            core.close()
+        _core_holder["core"] = None

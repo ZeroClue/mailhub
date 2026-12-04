@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -125,7 +126,11 @@ class Core:
         self._retry_policy = retry_policy or RetryPolicy()
         self._send_policy = send_policy or SendPolicy()
         self._adapters: dict[str, Any] = {}
+        self._adapter_lock = threading.Lock()
+        self._closed = False
         self._credentials_cache: dict[str, AccountCredentials] = {}
+        self._token_lock_guard = threading.Lock()
+        self._token_locks: dict[str, threading.Lock] = {}
 
     @property
     def config(self) -> Config:
@@ -164,32 +169,87 @@ class Core:
         self._store.save(data)
         self._credentials_cache[alias] = creds
 
+    def _reload_credentials(self, alias: str) -> AccountCredentials:
+        """Refresh the in-memory account credentials from the locked store."""
+        account_data = self._store.load().get("accounts", {}).get(alias, {})
+        creds = AccountCredentials(
+            access_token=account_data.get("access_token"),
+            refresh_token=account_data.get("refresh_token"),
+            expires_at=account_data.get("expires_at"),
+            client_id=account_data.get("client_id"),
+            client_secret=account_data.get("client_secret"),
+            oauth_provider=account_data.get("oauth_provider"),
+        )
+        self._credentials_cache[alias] = creds
+        return creds
+
     def _get_adapter(self, provider: str) -> Any:
         """Lazy-load and return a provider adapter."""
-        if provider not in self._adapters:
-            if provider == "gmail":
-                from .gmail import GmailAdapter
+        with self._adapter_lock:
+            if self._closed:
+                raise CoreError("Core is closed")
+            if provider not in self._adapters:
+                if provider == "gmail":
+                    from .gmail import GmailAdapter
 
-                self._adapters[provider] = GmailAdapter(self)
-            elif provider == "imap":
-                from .imap import create_imap_adapter
+                    self._adapters[provider] = GmailAdapter(self)
+                elif provider == "imap":
+                    from .imap import create_imap_adapter
 
-                self._adapters[provider] = create_imap_adapter(self)
-            elif provider == "graph":
-                from .graph import GraphAdapter
+                    self._adapters[provider] = create_imap_adapter(self)
+                elif provider == "graph":
+                    from .graph import GraphAdapter
 
-                self._adapters[provider] = GraphAdapter(self)
-            else:
-                raise CoreError(f"unsupported provider: {provider}")
-        return self._adapters[provider]
+                    self._adapters[provider] = GraphAdapter(self)
+                else:
+                    raise CoreError(f"unsupported provider: {provider}")
+            return self._adapters[provider]
+
+    def close(self) -> None:
+        """Stop new adapter use and close provider resources."""
+        with self._adapter_lock:
+            if self._closed:
+                return
+            self._closed = True
+            adapters = tuple(self._adapters.values())
+        first_error = None
+        for adapter in adapters:
+            close = getattr(adapter, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+        if first_error is not None:
+            raise first_error
+
+    def _token_lock(self, alias: str) -> threading.Lock:
+        with self._token_lock_guard:
+            return self._token_locks.setdefault(alias, threading.Lock())
 
     def _ensure_access_token(self, alias: str) -> str:
+        """Get a valid access token, coalescing refreshes for this account."""
+        with self._token_lock(alias):
+            creds = self._load_credentials(alias)
+            if (
+                creds.access_token
+                and creds.expires_at
+                and time.time() < creds.expires_at - 60
+            ):
+                return creds.access_token
+            with self._store.transaction():
+                self._reload_credentials(alias)
+                return self._ensure_access_token_locked(alias)
+
+    def _ensure_access_token_locked(self, alias: str, *, force: bool = False) -> str:
         """Get a valid access token, refreshing if necessary."""
         account = self._config.account(alias)
         creds = self._load_credentials(alias)
 
         if (
-            creds.access_token
+            not force
+            and creds.access_token
             and creds.expires_at
             and time.time() < creds.expires_at - 60
         ):
@@ -237,9 +297,22 @@ class Core:
         self._save_credentials(alias, creds)
         return creds.access_token
 
-    def _refresh_access_token(self, alias: str) -> str:
-        """Refresh the access token using the refresh token (public wrapper)."""
-        return self._ensure_access_token(alias)
+    def _refresh_access_token(
+        self, alias: str, *, rejected_token: str | None = None
+    ) -> str:
+        """Refresh a rejected token once, coalescing concurrent auth failures."""
+        with self._token_lock(alias):
+            with self._store.transaction():
+                creds = self._reload_credentials(alias)
+                if (
+                    rejected_token is not None
+                    and creds.access_token
+                    and creds.access_token != rejected_token
+                ):
+                    return self._ensure_access_token_locked(alias)
+                return self._ensure_access_token_locked(
+                    alias, force=rejected_token is not None
+                )
 
     def _audit(self, account: str, operation: str, details: dict[str, object]) -> None:
         """Write an audit log entry (never includes tokens or bodies)."""

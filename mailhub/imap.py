@@ -9,15 +9,68 @@ import base64
 import math
 import re
 import shlex
+import socket
 import smtplib
 import ssl
+import threading
 import time
+from functools import wraps
 from email.utils import formatdate, make_msgid
 from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any, Optional
 
 from .core import CoreError, SendDenied
+from .imap_pool import IMAPConnectionLease, IMAPConnectionPool
+
+
+def _retry_pooled_read(method):
+    """Retry a read-only operation once if its pooled connection was lost."""
+
+    @wraps(method)
+    def wrapped(self, alias: str, *args: Any, **kwargs: Any):
+        if not self._pool_enabled(alias):
+            return method(self, alias, *args, **kwargs)
+        self._connection_state.failed = False
+        try:
+            result = method(self, alias, *args, **kwargs)
+        except Exception:
+            if not self._connection_state.failed:
+                raise
+        else:
+            if not self._connection_state.failed:
+                return result
+        self._connection_state.failed = False
+        return method(self, alias, *args, **kwargs)
+
+    return wrapped
+
+
+def _report_ambiguous_pooled_mutation(method):
+    """Surface uncertain mutation outcomes without replaying the operation."""
+
+    @wraps(method)
+    def wrapped(self, alias: str, *args: Any, **kwargs: Any):
+        if not self._pool_enabled(alias):
+            return method(self, alias, *args, **kwargs)
+        self._connection_state.ambiguous = False
+        try:
+            result = method(self, alias, *args, **kwargs)
+        except Exception as error:
+            if self._connection_state.ambiguous:
+                raise CoreError(
+                    "ambiguous IMAP mutation failure; the operation was not replayed "
+                    "and its server-side outcome is unknown"
+                ) from error
+            raise
+        if self._connection_state.ambiguous:
+            raise CoreError(
+                "ambiguous IMAP mutation failure; the operation was not replayed "
+                "and its server-side outcome is unknown"
+            )
+        return result
+
+    return wrapped
 
 
 def _xoauth2_payload(username: str, access_token: str) -> bytes:
@@ -28,6 +81,20 @@ def _xoauth2_payload(username: str, access_token: str) -> bytes:
 def _xoauth2_base64(username: str, access_token: str) -> bytes:
     """Return the wire representation of a SASL XOAUTH2 response."""
     return base64.b64encode(_xoauth2_payload(username, access_token))
+
+
+def _xoauth2_authenticator(response: bytes):
+    """Return a per-connection callback for one XOAUTH2 initial response."""
+    response_sent = False
+
+    def auth_response(challenge: bytes) -> bytes:
+        nonlocal response_sent
+        if response_sent:
+            return b""
+        response_sent = True
+        return response
+
+    return auth_response
 
 
 def _parse_folder_list(folders: list[bytes]) -> list[dict[str, str]]:
@@ -67,6 +134,8 @@ class IMAPConfig:
 
     # Auth method
     auth_method: str = "plain"  # "plain", "oauth2", "app_password"
+    pool_enabled: bool = False
+    pool_max: int = 1
 
     def get_smtp_host(self) -> str:
         return self.smtp_host or self.host.replace("imap", "smtp")
@@ -98,6 +167,10 @@ class IMAPAdapter:
         self._core = core
         self._configs: dict[str, IMAPConfig] = {}
         self._special_folders_cache: dict[str, dict[str, str]] = {}
+        self._pools: dict[tuple[Any, ...], IMAPConnectionPool] = {}
+        self._pools_lock = threading.Lock()
+        self._connection_state = threading.local()
+        self._closed = False
 
     def _get_config(self, alias: str) -> IMAPConfig:
         """Get IMAP config for account - per-account config with global fallback."""
@@ -150,13 +223,68 @@ class IMAPAdapter:
                     "smtp_use_starttls", raw.get("imap_smtp_use_starttls")
                 ),
                 auth_method=auth_method,
+                pool_enabled=account_raw.get("pool_enabled", False),
+                pool_max=account_raw.get("pool_max", 1),
             )
         return self._configs[alias]
 
+    def _pool_enabled(self, alias: str) -> bool:
+        return self._get_config(alias).pool_enabled is True
+
+    def _pool_key(self, alias: str, config: IMAPConfig) -> tuple[Any, ...]:
+        """Return a connection identity without any password or access token."""
+        return (
+            alias,
+            config.host,
+            config.port,
+            config.use_ssl,
+            config.use_starttls,
+            config.username,
+            config.auth_method,
+        )
+
+    def _record_pool_release(self, broken: bool, ambiguous: bool) -> None:
+        if broken:
+            self._connection_state.failed = True
+        if ambiguous:
+            self._connection_state.ambiguous = True
+
     def _connect_imap(
         self, config: IMAPConfig, alias: str | None = None
+    ) -> imaplib.IMAP4_SSL | imaplib.IMAP4 | IMAPConnectionLease:
+        """Create a connection or lease one when pooling is enabled."""
+        if alias and config.pool_enabled:
+            key = self._pool_key(alias, config)
+            with self._pools_lock:
+                if self._closed:
+                    raise CoreError("IMAP adapter is closed")
+                pool = self._pools.get(key)
+                if pool is None:
+                    pool = IMAPConnectionPool(
+                        lambda: self._open_imap_connection(config, alias),
+                        config.pool_max,
+                        self._record_pool_release,
+                    )
+                    self._pools[key] = pool
+            try:
+                return pool.acquire()
+            except Exception as error:
+                if isinstance(
+                    error,
+                    (imaplib.IMAP4.abort, OSError, EOFError, ssl.SSLError),
+                ):
+                    self._record_pool_release(True, False)
+                if isinstance(error, RuntimeError):
+                    raise CoreError(str(error)) from error
+                raise
+        if self._closed:
+            raise CoreError("IMAP adapter is closed")
+        return self._open_imap_connection(config, alias)
+
+    def _open_imap_connection(
+        self, config: IMAPConfig, alias: str | None = None
     ) -> imaplib.IMAP4_SSL | imaplib.IMAP4:
-        """Create IMAP connection."""
+        """Open and authenticate a fresh IMAP connection."""
         access_token = None
         if config.auth_method not in ("oauth2", "plain", "app_password"):
             raise CoreError(f"unsupported IMAP auth_method: {config.auth_method}")
@@ -167,36 +295,43 @@ class IMAPAdapter:
                 raise CoreError("IMAP OAuth2 requires an IMAP username; run auth flow")
             access_token = self._core._ensure_access_token(alias)
 
-        if config.use_ssl:
-            ctx = ssl.create_default_context()
-            conn = imaplib.IMAP4_SSL(
-                config.host, config.port, ssl_context=ctx, timeout=config.timeout
-            )
-        else:
-            conn = imaplib.IMAP4(config.host, config.port, timeout=config.timeout)
-            if config.use_starttls:
-                conn.starttls()
+        max_auth_attempts = (
+            2 if config.pool_enabled and config.auth_method == "oauth2" else 1
+        )
+        for attempt in range(max_auth_attempts):
+            if config.use_ssl:
+                ctx = ssl.create_default_context()
+                conn = imaplib.IMAP4_SSL(
+                    config.host, config.port, ssl_context=ctx, timeout=config.timeout
+                )
+            else:
+                conn = imaplib.IMAP4(config.host, config.port, timeout=config.timeout)
 
-        # Support different auth methods
-        if config.auth_method == "oauth2":
-            assert access_token is not None
-            response = _xoauth2_payload(config.username, access_token)
-            response_sent = False
+            try:
+                if not config.use_ssl and config.use_starttls:
+                    conn.starttls()
+                if config.auth_method == "oauth2":
+                    assert access_token is not None
+                    response = _xoauth2_payload(config.username, access_token)
+                    conn.authenticate("XOAUTH2", _xoauth2_authenticator(response))
+                else:
+                    conn.login(config.username, config.password)
+                return conn
+            except Exception as error:
+                from .imap_pool import _close_connection
 
-            def auth_response(challenge: bytes) -> bytes:
-                nonlocal response_sent
-                if response_sent:
-                    return b""
-                response_sent = True
-                return response
+                _close_connection(conn)
+                if (
+                    not isinstance(error, imaplib.IMAP4.error)
+                    or attempt + 1 >= max_auth_attempts
+                    or not alias
+                ):
+                    raise
+                access_token = self._core._refresh_access_token(
+                    alias, rejected_token=access_token
+                )
 
-            conn.authenticate("XOAUTH2", auth_response)
-        elif config.auth_method in ("plain", "app_password"):
-            # Plain auth (username/password or app password)
-            conn.login(config.username, config.password)
-        else:
-            raise CoreError(f"unsupported IMAP auth_method: {config.auth_method}")
-        return conn
+        raise CoreError("IMAP authentication failed")
 
     def _connect_smtp(self, config: IMAPConfig, alias: str) -> smtplib.SMTP:
         """Create SMTP connection."""
@@ -310,6 +445,7 @@ class IMAPAdapter:
             "flags": [],
         }
 
+    @_retry_pooled_read
     def folders(self, alias: str) -> list[dict[str, Any]]:
         """List IMAP folders."""
         config = self._get_config(alias)
@@ -326,6 +462,7 @@ class IMAPAdapter:
             except Exception:
                 pass
 
+    @_retry_pooled_read
     def folder_status(self, alias: str, folder_name: str) -> dict[str, Any]:
         """Get folder status (message counts, unseen, etc.) via IMAP STATUS."""
         config = self._get_config(alias)
@@ -366,6 +503,7 @@ class IMAPAdapter:
                 results.append({"folder": folder["name"], "error": str(e)})
         return results
 
+    @_retry_pooled_read
     def get_special_use_folders(self, alias: str) -> dict[str, str]:
         """Detect special-use folders (RFC 6154) like Inbox, Sent, Drafts, Trash, Junk, Archive."""
         if alias in self._special_folders_cache:
@@ -465,6 +603,7 @@ class IMAPAdapter:
         self._special_folders_cache[alias] = dict(special_folders)
         return special_folders
 
+    @_report_ambiguous_pooled_mutation
     def set_message_flags(
         self,
         alias: str,
@@ -551,6 +690,7 @@ class IMAPAdapter:
             except Exception:
                 pass
 
+    @_report_ambiguous_pooled_mutation
     def batch_move(
         self, alias: str, message_ids: list[str], destination: str
     ) -> dict[str, Any]:
@@ -599,6 +739,7 @@ class IMAPAdapter:
         """Move multiple messages to Trash."""
         return self.batch_move(alias, message_ids, "Trash")
 
+    @_retry_pooled_read
     def search(
         self,
         alias: str,
@@ -611,7 +752,7 @@ class IMAPAdapter:
         conn = self._connect_imap(config, alias)
         try:
             folder = page_token or "INBOX"
-            status, _ = conn.select(folder, readonly=True)
+            status, _ = conn.select(self._imap_quote(folder), readonly=True)
             if status != "OK":
                 raise CoreError(f"Failed to select folder {folder}")
 
@@ -805,6 +946,7 @@ class IMAPAdapter:
 
         return " ".join(parts) if parts else "ALL"
 
+    @_retry_pooled_read
     def get(self, alias: str, message_id: str) -> dict[str, Any]:
         """Get a message by ID."""
         config = self._get_config(alias)
@@ -918,6 +1060,22 @@ class IMAPAdapter:
         conn = self._connect_smtp(config, alias)
         try:
             conn.sendmail(config.get_smtp_username(), all_recipients, msg_bytes)
+        except Exception as error:
+            if config.pool_enabled and isinstance(
+                error,
+                (
+                    smtplib.SMTPServerDisconnected,
+                    socket.timeout,
+                    OSError,
+                    EOFError,
+                    ssl.SSLError,
+                ),
+            ):
+                raise CoreError(
+                    "ambiguous SMTP submission failure; delivery outcome is unknown "
+                    "and the message was not retried"
+                ) from error
+            raise
         finally:
             try:
                 conn.quit()
@@ -976,6 +1134,15 @@ class IMAPAdapter:
                 return f"IMAP APPEND failed: {data}"
             return None
         except Exception as error:
+            if (
+                config.pool_enabled
+                and getattr(conn, "broken", False)
+                and getattr(conn, "mutation_started", False)
+            ):
+                return (
+                    "ambiguous IMAP APPEND failure; sent-copy outcome is unknown "
+                    "and the APPEND was not retried"
+                )
             return f"{type(error).__name__}: {error}"
         finally:
             if conn is not None:
@@ -984,6 +1151,7 @@ class IMAPAdapter:
                 except Exception:
                     pass
 
+    @_report_ambiguous_pooled_mutation
     def draft(
         self,
         alias: str,
@@ -1072,6 +1240,7 @@ class IMAPAdapter:
             except Exception:
                 pass
 
+    @_report_ambiguous_pooled_mutation
     def move(self, alias: str, message_id: str, destination: str) -> dict[str, Any]:
         """Move message to folder."""
         config = self._get_config(alias)
@@ -1110,6 +1279,7 @@ class IMAPAdapter:
         """Move message to Trash."""
         return self.move(alias, message_id, "Trash")
 
+    @_report_ambiguous_pooled_mutation
     def create_folder(self, alias: str, folder_name: str) -> dict[str, Any]:
         """Create a new IMAP folder."""
         config = self._get_config(alias)
@@ -1125,6 +1295,7 @@ class IMAPAdapter:
             except Exception:
                 pass
 
+    @_report_ambiguous_pooled_mutation
     def delete_folder(self, alias: str, folder_name: str) -> dict[str, Any]:
         """Delete an IMAP folder."""
         config = self._get_config(alias)
@@ -1140,6 +1311,7 @@ class IMAPAdapter:
             except Exception:
                 pass
 
+    @_report_ambiguous_pooled_mutation
     def rename_folder(self, alias: str, old_name: str, new_name: str) -> dict[str, Any]:
         """Rename an IMAP folder."""
         config = self._get_config(alias)
@@ -1157,6 +1329,12 @@ class IMAPAdapter:
 
     def close(self) -> None:
         """Close any open connections."""
+        with self._pools_lock:
+            self._closed = True
+            pools = list(self._pools.values())
+        for pool in pools:
+            pool.close()
+        self._pools.clear()
         self._configs.clear()
         self._special_folders_cache.clear()
 

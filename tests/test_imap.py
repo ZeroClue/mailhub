@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import imaplib
+import smtplib
 import socket
 import threading
 import time
@@ -459,8 +461,14 @@ def test_imap_search_times_out_when_server_stalls_on_select(adapter, mock_core):
 
 def test_search_splits_search_criteria_without_quoting_expression(adapter, mock_imap):
     adapter.search("test_account", "subject:[Abuse]", page_token="Sent")
-    mock_imap.select.assert_called_once_with("Sent", readonly=True)
+    mock_imap.select.assert_called_once_with('"Sent"', readonly=True)
     mock_imap.search.assert_called_once_with(None, "SUBJECT", '"[Abuse]"')
+
+
+def test_search_quotes_special_use_mailbox_names(adapter, mock_imap):
+    mock_imap.search.return_value = ("OK", [b""])
+    adapter.search("test_account", "ALL", page_token="[Gmail]/Sent Mail")
+    mock_imap.select.assert_called_once_with('"[Gmail]/Sent Mail"', readonly=True)
 
 
 def test_sent_copy_appends_to_detected_sent_folder(adapter, mock_imap):
@@ -645,3 +653,141 @@ def test_draft_falls_back_to_drafts_when_no_folder_is_detected(adapter, mock_ima
 
     mock_imap.select.assert_called_once_with("Drafts", readonly=False)
     assert mock_imap.append.call_args.args[0] == "Drafts"
+
+
+def _enable_pool(mock_core, max_connections=1):
+    mock_core._config._raw["accounts"]["test_account"].update(
+        {"pool_enabled": True, "pool_max": max_connections}
+    )
+    adapter = IMAPAdapter(mock_core)
+    return adapter, adapter._get_config("test_account")
+
+
+def test_pooled_lease_is_exclusive_and_reuses_connection(mock_core, mock_imap):
+    from concurrent.futures import ThreadPoolExecutor
+
+    adapter, config = _enable_pool(mock_core)
+    first = adapter._connect_imap(config, "test_account")
+    started = threading.Event()
+
+    def acquire_second():
+        started.set()
+        return adapter._connect_imap(config, "test_account")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(acquire_second)
+        assert started.wait(timeout=1)
+        with pytest.raises(TimeoutError):
+            pending.result(timeout=0.05)
+        first.logout()
+        second = pending.result(timeout=1)
+
+    assert first._connection is second._connection
+    assert "password123" not in repr(next(iter(adapter._pools)))
+    assert mock_imap.list.call_count == 0
+    assert mock_imap.logout.call_count == 0
+    second.logout()
+    adapter.close()
+
+
+def test_pooled_read_retires_connection_and_retries_once(mock_core, mock_imap):
+    adapter, _ = _enable_pool(mock_core)
+    fresh = MagicMock()
+    fresh.login.return_value = ("OK", [b"Logged in"])
+    fresh.list.return_value = ("OK", [b'(\\HasNoChildren) "." "INBOX"'])
+    mock_imap.list.side_effect = imaplib.IMAP4.abort("connection dropped")
+
+    with patch(
+        "mailhub.imap.imaplib.IMAP4_SSL", side_effect=[mock_imap, fresh]
+    ) as connect:
+        folders = adapter.folders("test_account")
+
+    assert folders == [{"name": "INBOX", "id": "INBOX"}]
+    assert connect.call_count == 2
+    mock_imap.shutdown.assert_called_once()
+    mock_imap.logout.assert_not_called()
+    fresh.logout.assert_not_called()
+    adapter.close()
+
+
+def test_pooled_mutation_failure_is_ambiguous_and_never_replayed(mock_core, mock_imap):
+    adapter, _ = _enable_pool(mock_core)
+    mock_imap.select.return_value = ("OK", [b"10"])
+    mock_imap.search.return_value = ("OK", [b"42"])
+    mock_imap.copy.side_effect = imaplib.IMAP4.abort("connection dropped")
+
+    with patch("mailhub.imap.imaplib.IMAP4_SSL", return_value=mock_imap) as connect:
+        with pytest.raises(CoreError, match="ambiguous IMAP mutation failure"):
+            adapter.move("test_account", "<id@example.com>", "Archive")
+
+    assert connect.call_count == 1
+    mock_imap.copy.assert_called_once()
+    mock_imap.shutdown.assert_called_once()
+    adapter.close()
+
+
+def test_pooled_smtp_submission_failure_is_ambiguous_and_never_replayed(
+    mock_core, mock_imap
+):
+    adapter, _ = _enable_pool(mock_core)
+    smtp = MagicMock()
+    smtp.sendmail.side_effect = smtplib.SMTPServerDisconnected("connection lost")
+
+    with patch.object(adapter, "_connect_smtp", return_value=smtp):
+        with pytest.raises(CoreError, match="ambiguous SMTP submission failure"):
+            adapter.send(
+                "test_account",
+                to=["recipient@example.com"],
+                cc=[],
+                bcc=[],
+                subject="A subject",
+                text_body="body",
+                html_body=None,
+                in_reply_to=None,
+                references=[],
+                confirm=True,
+            )
+
+    smtp.sendmail.assert_called_once()
+    smtp.quit.assert_called_once()
+    mock_imap.append.assert_not_called()
+    adapter.close()
+
+
+def test_pooled_gmail_auth_rejection_refreshes_before_new_connection(
+    mock_core, mock_imap
+):
+    adapter, config = _enable_pool(mock_core)
+    mock_core._config._raw["accounts"]["test_account"].update(
+        {"auth_method": "oauth2", "imap_username": "user@example.com"}
+    )
+    mock_core._ensure_access_token = MagicMock(return_value="stale-token")
+    mock_core._refresh_access_token = MagicMock(return_value="refreshed-token")
+    config.auth_method = "oauth2"
+    config.username = "user@example.com"
+    mock_imap.authenticate.side_effect = imaplib.IMAP4.error("AUTHENTICATIONFAILED")
+    fresh = MagicMock()
+    fresh.authenticate.return_value = ("OK", [b"Authenticated"])
+
+    with patch("mailhub.imap.imaplib.IMAP4_SSL", side_effect=[mock_imap, fresh]):
+        lease = adapter._connect_imap(config, "test_account")
+
+    first_response = mock_imap.authenticate.call_args.args[1](b"")
+    second_response = fresh.authenticate.call_args.args[1](b"")
+    assert b"stale-token" in first_response
+    assert b"refreshed-token" in second_response
+    mock_core._refresh_access_token.assert_called_once_with(
+        "test_account", rejected_token="stale-token"
+    )
+    lease.logout()
+    adapter.close()
+
+
+def test_pool_is_disabled_for_unset_account(adapter, mock_imap):
+    adapter._core._config._raw["imap"]["pool_enabled"] = True
+    assert adapter._get_config("test_account").pool_enabled is False
+
+    assert adapter.folders("test_account")
+
+    assert adapter._pools == {}
+    mock_imap.logout.assert_called_once()

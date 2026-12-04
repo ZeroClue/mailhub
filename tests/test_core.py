@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -15,6 +18,7 @@ from mailhub.core import (
     SendPolicy,
     _state_path,
 )
+from mailhub.config import parse_config
 
 
 class TestStatePath:
@@ -98,6 +102,77 @@ capabilities = ["mail"]
     def test_initializes_with_config_and_store(self, core, temp_config, temp_state):
         assert core._config is not None
         assert core._store is not None
+
+    def test_rejected_token_refreshes_are_coalesced(self, core):
+        core._store.save(
+            {
+                "accounts": {
+                    "personal": {
+                        "access_token": "rejected-token",
+                        "expires_at": time.time() + 3600,
+                        "refresh_token": "refresh-token",
+                        "client_id": "client-id",
+                        "client_secret": "client-secret",
+                    }
+                }
+            }
+        )
+        refresh_started = threading.Event()
+        allow_refresh = threading.Event()
+
+        def refresh_token(*_args):
+            refresh_started.set()
+            assert allow_refresh.wait(timeout=2)
+            return {"access_token": "new-token", "expires_in": 3600}
+
+        with patch("mailhub.core.refresh", side_effect=refresh_token) as refresh:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(
+                    core._refresh_access_token,
+                    "personal",
+                    rejected_token="rejected-token",
+                )
+                assert refresh_started.wait(timeout=1)
+                second = executor.submit(
+                    core._refresh_access_token,
+                    "personal",
+                    rejected_token="rejected-token",
+                )
+                allow_refresh.set()
+                assert first.result(timeout=2) == "new-token"
+                assert second.result(timeout=2) == "new-token"
+
+        refresh.assert_called_once()
+
+    def test_concurrent_first_use_creates_one_provider_adapter(self, tmp_path):
+        config = parse_config(
+            {"accounts": {"personal": {"provider": "imap", "capabilities": ["mail"]}}}
+        )
+        core = Core(config=config, state_file=tmp_path / "credentials.json")
+        adapter = object()
+
+        with patch("mailhub.imap.create_imap_adapter", return_value=adapter) as create:
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                adapters = list(
+                    executor.map(lambda _: core._get_adapter("imap"), range(8))
+                )
+
+        assert all(result is adapter for result in adapters)
+        create.assert_called_once_with(core)
+
+    def test_close_closes_adapters_and_rejects_new_ones(self, tmp_path):
+        config = parse_config(
+            {"accounts": {"personal": {"provider": "imap", "capabilities": ["mail"]}}}
+        )
+        core = Core(config=config, state_file=tmp_path / "credentials.json")
+        adapter = MagicMock()
+        core._adapters["imap"] = adapter
+
+        core.close()
+
+        adapter.close.assert_called_once_with()
+        with pytest.raises(CoreError, match="Core is closed"):
+            core._get_adapter("imap")
 
     def test_loads_accounts_from_config(self, core):
         accounts = core._config.accounts

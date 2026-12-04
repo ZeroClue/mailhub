@@ -45,6 +45,8 @@ class Account:
     oauth_scope: str = ""
     drafts_folder: str = ""
     sent_copy: bool = True
+    pool_enabled: bool = False
+    pool_max: int = 1
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,16 @@ def parse_config(data: dict[str, Any]) -> Config:
         drafts_folder = raw_account.get("drafts_folder", "")
         if not isinstance(drafts_folder, str):
             raise ConfigError(f"account {alias}.drafts_folder must be a string")
+        pool_enabled = raw_account.get("pool_enabled", False)
+        if not isinstance(pool_enabled, bool):
+            raise ConfigError(f"account {alias}.pool_enabled must be a boolean")
+        pool_max = raw_account.get("pool_max", 1)
+        if isinstance(pool_max, bool) or not isinstance(pool_max, int):
+            raise ConfigError(
+                f"account {alias}.pool_max must be an integer from 1 to 3"
+            )
+        if not 1 <= pool_max <= 3:
+            raise ConfigError(f"account {alias}.pool_max must be from 1 to 3")
         provider = _require_string(
             raw_account.get("provider"), f"account {alias}.provider"
         )
@@ -150,6 +162,10 @@ def parse_config(data: dict[str, Any]) -> Config:
             supported = ", ".join(sorted(PROVIDER_CAPABILITIES))
             raise ConfigError(
                 f"account {alias} uses unsupported provider {provider!r}; supported: {supported}"
+            )
+        if provider != "imap" and (pool_enabled or pool_max != 1):
+            raise ConfigError(
+                f"account {alias} IMAP pool settings require provider = 'imap'"
             )
         raw_capabilities = raw_account.get("capabilities")
         if not isinstance(raw_capabilities, list) or not raw_capabilities:
@@ -181,6 +197,8 @@ def parse_config(data: dict[str, Any]) -> Config:
                 oauth_scope=oauth_scope,
                 drafts_folder=drafts_folder,
                 sent_copy=raw_account.get("sent_copy", True),
+                pool_enabled=pool_enabled,
+                pool_max=pool_max,
             )
         )
 
@@ -341,6 +359,10 @@ def _serialize_account(account: Account) -> dict[str, Any]:
         data["oauth_scope"] = account.oauth_scope
     if account.drafts_folder:
         data["drafts_folder"] = account.drafts_folder
+    if account.pool_enabled:
+        data["pool_enabled"] = True
+    if account.pool_max != 1:
+        data["pool_max"] = account.pool_max
     return data
 
 

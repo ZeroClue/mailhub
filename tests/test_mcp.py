@@ -92,6 +92,18 @@ def test_read_only_mode_explicit():
     assert registered == set(READ_ONLY_TOOL_NAMES)
 
 
+def test_run_stdio_closes_core_on_shutdown(monkeypatch):
+    core = MagicMock()
+    server = MagicMock()
+    monkeypatch.setitem(mcp._core_holder, "core", core)
+    monkeypatch.setattr(mcp, "create_server", lambda **_: server)
+
+    mcp.run_stdio()
+
+    core.close.assert_called_once_with()
+    assert mcp._core_holder["core"] is None
+
+
 def test_folder_status_without_folder_uses_provider_statuses(tmp_path, monkeypatch):
     config_file = tmp_path / "config.toml"
     config_file.write_text(

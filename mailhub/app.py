@@ -64,9 +64,7 @@ async def lifespan(app: FastAPI):
     yield
     # Graceful shutdown
     if _core:
-        for adapter in _core._adapters.values():
-            if hasattr(adapter, "close"):
-                adapter.close()
+        _core.close()
         # Give adapters time to flush/cleanup
         import asyncio
 
@@ -77,7 +75,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
     app = FastAPI(
         title="Mailhub",
         description="Local personal-operations hub for AI assistants",
-        version="0.1.30",
+        version="0.1.31",
         lifespan=lifespan,
     )
     app.state.config_file = config_file
@@ -85,7 +83,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
     @app.get("/health")
     async def health():
         """Health check endpoint - returns basic status."""
-        return {"status": "ok", "version": "0.1.30"}
+        return {"status": "ok", "version": "0.1.31"}
 
     @app.get("/health/detailed")
     async def health_detailed():
@@ -94,7 +92,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             return {
                 "status": "degraded",
-                "version": "0.1.30",
+                "version": "0.1.31",
                 "error": "Core not initialized",
             }
 
@@ -114,7 +112,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         all_ok = all(s.get("status") == "ok" for s in adapter_status.values())
         return {
             "status": "ok" if all_ok else "degraded",
-            "version": "0.1.30",
+            "version": "0.1.31",
             "adapters": adapter_status,
         }
 

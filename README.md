@@ -244,10 +244,38 @@ capabilities = ["mail"]
 imap_timeout = 45
 ```
 
-Timed-out operations fail instead of waiting indefinitely. Connection pooling
-is planned as an opt-in feature for a later release; see the
-[connection-pooling design note](docs/design/connection-pooling.md) for its
-approved design.
+Timed-out operations fail instead of waiting indefinitely. See the
+[connection-pooling design note](docs/design/connection-pooling.md) for the
+pooling behavior available since 0.1.31.
+
+### IMAP connection pooling (`pool_enabled`, `pool_max`)
+
+Pooling is opt-in per IMAP account and disabled by default. An unset
+`pool_enabled` keeps the per-operation connection behavior. The default pool
+size is one connection per account. Set `pool_max` to 2 or 3 for that many
+exclusive concurrent leases; larger values are rejected. Idle connections
+expire after five minutes.
+
+```toml
+[accounts.work_imap]
+provider = "imap"
+capabilities = ["mail"]
+pool_enabled = true
+pool_max = 2
+```
+
+Read-only LIST, STATUS, SELECT, SEARCH, and FETCH operations retry once after a
+connection failure on a freshly authenticated connection. IMAP mutations and
+SMTP submission are never replayed after an uncertain failure; MailHub reports
+that the server-side outcome may be ambiguous. On shutdown, MailHub waits up to
+10 seconds for active leases, then closes remaining sockets. New Gmail IMAP
+connections obtain a current OAuth token and refresh rejected tokens through
+the shared credential lock.
+
+### REST provider calls (0.1.30)
+
+REST endpoints run synchronous provider calls in worker threads. Slow IMAP or
+HTTP operations do not block unrelated requests such as health checks.
 
 ### Batch REST endpoint
 

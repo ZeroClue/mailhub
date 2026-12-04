@@ -79,6 +79,65 @@ def test_account_drafts_folder_is_loaded_and_saved(tmp_path):
     assert 'drafts_folder = "INBOX.Drafts"' in path.read_text()
 
 
+def test_pool_settings_default_off_and_round_trip(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[accounts.personal]\n"
+        "provider = 'imap'\n"
+        "capabilities = ['mail']\n"
+        "pool_enabled = true\n"
+        "pool_max = 3\n"
+    )
+
+    config = load_config(path)
+    account = config.account("personal")
+    assert account.pool_enabled is True
+    assert account.pool_max == 3
+
+    save_config(config, path)
+    saved = load_config(path).account("personal")
+    assert saved.pool_enabled is True
+    assert saved.pool_max == 3
+
+    default = parse_config(
+        {"accounts": {"inbox": {"provider": "imap", "capabilities": ["mail"]}}}
+    ).account("inbox")
+    assert default.pool_enabled is False
+    assert default.pool_max == 1
+
+
+@pytest.mark.parametrize("value", [0, 4, True, "2"])
+def test_config_rejects_invalid_pool_max(value):
+    with pytest.raises(ConfigError, match="pool_max"):
+        parse_config(
+            {
+                "accounts": {
+                    "inbox": {
+                        "provider": "imap",
+                        "capabilities": ["mail"],
+                        "pool_max": value,
+                    }
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize("value", [1, "true", None])
+def test_config_rejects_non_boolean_pool_enabled(value):
+    with pytest.raises(ConfigError, match="pool_enabled"):
+        parse_config(
+            {
+                "accounts": {
+                    "inbox": {
+                        "provider": "imap",
+                        "capabilities": ["mail"],
+                        "pool_enabled": value,
+                    }
+                }
+            }
+        )
+
+
 def test_config_rejects_unsupported_provider_capability():
     with pytest.raises(ConfigError, match="does not support: tasks"):
         parse_config(

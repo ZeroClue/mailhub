@@ -2,6 +2,16 @@
 
 ### Changed
 - **REST provider calls run off the event loop** — Synchronous Core/provider calls now run in AnyIO worker threads, so slow mail operations do not block unrelated REST requests.
+- **Feature documentation** — Document `[send_policy]`, `sent_copy`, `imap_timeout`, the capped batch endpoint, and the approved pooling design.
+
+## [0.1.31] - 2026-12-04
+
+### Added
+- **Opt-in IMAP connection pooling** — Add exclusive per-account leases with `pool_enabled` defaulting off, `pool_max` capped at 3, five-minute idle expiry, one retry for failed read operations, explicit ambiguous mutation failures without replay, and bounded shutdown draining.
+- **Gmail OAuth refresh for pooled sessions** — Refresh rejected access tokens before opening a replacement connection and coalesce concurrent refreshes under the credential store lock.
+
+### Fixed
+- **IMAP mailbox selection** — Quote mailbox names in search selection so Gmail's `[Gmail]/Sent Mail` folder is accepted by IMAP servers.
 
 ## [0.1.29] - 2026-12-04
 

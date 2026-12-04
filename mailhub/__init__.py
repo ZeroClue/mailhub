@@ -2,6 +2,6 @@
 
 from .config import Account, Config, ConfigError, load_config
 
-__version__ = "0.1.30"
+__version__ = "0.1.31"
 
 __all__ = ["Account", "Config", "ConfigError", "load_config", "__version__"]
