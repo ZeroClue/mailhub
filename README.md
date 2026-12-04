@@ -245,8 +245,9 @@ imap_timeout = 45
 ```
 
 Timed-out operations fail instead of waiting indefinitely. Connection pooling
-is not implemented; see the [connection-pooling design note](docs/design/connection-pooling.md)
-for the proposal and decisions awaiting review.
+is planned as an opt-in feature for a later release; see the
+[connection-pooling design note](docs/design/connection-pooling.md) for its
+approved design.
 
 ### Batch REST endpoint
 

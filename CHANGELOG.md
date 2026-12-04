@@ -1,3 +1,8 @@
+## [0.1.30] - 2026-12-04
+
+### Changed
+- **REST provider calls run off the event loop** — Synchronous Core/provider calls now run in AnyIO worker threads, so slow mail operations do not block unrelated REST requests.
+
 ## [0.1.29] - 2026-12-04
 
 ### Added

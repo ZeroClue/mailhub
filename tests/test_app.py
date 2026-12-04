@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -899,6 +901,32 @@ def test_batch_endpoint_requires_full_scope(client):
         json={"operations": [{"op": "search", "query": "cloud.co.za"}]},
     )
     assert response.status_code == 403
+
+
+def test_slow_provider_call_does_not_block_other_rest_requests(client, mock_core):
+    entered = Event()
+    release = Event()
+
+    def slow_folders(_alias):
+        entered.set()
+        assert release.wait(timeout=2)
+        return []
+
+    mock_core.folders.side_effect = slow_folders
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(
+            client.get,
+            "/accounts/test_account/folders",
+            headers={"Authorization": "Bearer ro_test"},
+        )
+        try:
+            assert entered.wait(timeout=2)
+            health = client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["status"] == "ok"
+        finally:
+            release.set()
+        assert pending.result(timeout=2).status_code == 200
 
 
 # ============================================================================

@@ -6,9 +6,11 @@ import ipaddress
 import secrets
 import signal
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal, Optional
 
+import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
@@ -44,6 +46,11 @@ def get_core() -> Optional[Core]:
     return _core
 
 
+async def _run_core_call(func, /, *args, **kwargs):
+    """Run a synchronous Core/provider call without blocking the event loop."""
+    return await anyio.to_thread.run_sync(partial(func, *args, **kwargs))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _core
@@ -70,7 +77,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
     app = FastAPI(
         title="Mailhub",
         description="Local personal-operations hub for AI assistants",
-        version="0.1.22",
+        version="0.1.30",
         lifespan=lifespan,
     )
     app.state.config_file = config_file
@@ -78,7 +85,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
     @app.get("/health")
     async def health():
         """Health check endpoint - returns basic status."""
-        return {"status": "ok", "version": "0.1.22"}
+        return {"status": "ok", "version": "0.1.30"}
 
     @app.get("/health/detailed")
     async def health_detailed():
@@ -87,7 +94,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             return {
                 "status": "degraded",
-                "version": "0.1.22",
+                "version": "0.1.30",
                 "error": "Core not initialized",
             }
 
@@ -96,7 +103,9 @@ def create_app(config_file: Path | None = None) -> FastAPI:
             try:
                 # Quick health check on each adapter
                 profile = (
-                    adapter.profile("default") if hasattr(adapter, "profile") else {}
+                    await _run_core_call(adapter.profile, "default")
+                    if hasattr(adapter, "profile")
+                    else {}
                 )
                 adapter_status[name] = {"status": "ok", "profile": profile}
             except Exception as e:
@@ -105,7 +114,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         all_ok = all(s.get("status") == "ok" for s in adapter_status.values())
         return {
             "status": "ok" if all_ok else "degraded",
-            "version": "0.1.22",
+            "version": "0.1.30",
             "adapters": adapter_status,
         }
 
@@ -130,7 +139,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.folders(alias)
+            return await _run_core_call(core.folders, alias)
         except CoreError as e:
             raise HTTPException(404, str(e))
 
@@ -146,7 +155,9 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.search(alias, q, max_results=max_results, page_token=page_token)
+            return await _run_core_call(
+                core.search, alias, q, max_results=max_results, page_token=page_token
+            )
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -158,7 +169,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.get(alias, message_id)
+            return await _run_core_call(core.get, alias, message_id)
         except CoreError as e:
             raise HTTPException(404, str(e))
 
@@ -174,7 +185,8 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.send(
+            return await _run_core_call(
+                core.send,
                 alias,
                 to=msg.to,
                 cc=msg.cc,
@@ -202,7 +214,8 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.draft(
+            return await _run_core_call(
+                core.draft,
                 alias,
                 to=msg.to,
                 cc=msg.cc,
@@ -230,7 +243,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.move(alias, message_id, req.destination)
+            return await _run_core_call(core.move, alias, message_id, req.destination)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -246,7 +259,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.trash(alias, message_id)
+            return await _run_core_call(core.trash, alias, message_id)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -262,7 +275,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.create_folder(alias, req.name)
+            return await _run_core_call(core.create_folder, alias, req.name)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -278,7 +291,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.delete_folder(alias, folder_name)
+            return await _run_core_call(core.delete_folder, alias, folder_name)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -295,7 +308,9 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.rename_folder(alias, folder_name, req.new_name)
+            return await _run_core_call(
+                core.rename_folder, alias, folder_name, req.new_name
+            )
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -308,7 +323,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.folder_statuses(alias)
+            return await _run_core_call(core.folder_statuses, alias)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -322,7 +337,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.folder_status(alias, folder_name)
+            return await _run_core_call(core.folder_status, alias, folder_name)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -335,7 +350,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.special_use_folders(alias)
+            return await _run_core_call(core.special_use_folders, alias)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -351,8 +366,12 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.set_message_flags(
-                alias, req.message_ids, req.add_flags, req.remove_flags
+            return await _run_core_call(
+                core.set_message_flags,
+                alias,
+                req.message_ids,
+                req.add_flags,
+                req.remove_flags,
             )
         except CoreError as e:
             raise HTTPException(400, str(e))
@@ -369,7 +388,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.mark_read(alias, req.message_ids)
+            return await _run_core_call(core.mark_read, alias, req.message_ids)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -385,7 +404,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.mark_unread(alias, req.message_ids)
+            return await _run_core_call(core.mark_unread, alias, req.message_ids)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -401,7 +420,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.flag_messages(alias, req.message_ids)
+            return await _run_core_call(core.flag_messages, alias, req.message_ids)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -417,7 +436,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.unflag_messages(alias, req.message_ids)
+            return await _run_core_call(core.unflag_messages, alias, req.message_ids)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -433,7 +452,9 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.batch_move(alias, req.message_ids, req.destination)
+            return await _run_core_call(
+                core.batch_move, alias, req.message_ids, req.destination
+            )
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -449,7 +470,7 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         if core is None:
             raise HTTPException(503, "Core not initialized")
         try:
-            return core.batch_delete(alias, req.message_ids)
+            return await _run_core_call(core.batch_delete, alias, req.message_ids)
         except CoreError as e:
             raise HTTPException(400, str(e))
 
@@ -469,7 +490,8 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         for index, operation in enumerate(req.operations):
             try:
                 if operation.op == "search":
-                    result = core.search(
+                    result = await _run_core_call(
+                        core.search,
                         alias,
                         operation.query,
                         max_results=operation.max_results,
@@ -477,13 +499,16 @@ def create_app(config_file: Path | None = None) -> FastAPI:
                     )
                 elif operation.op == "delete":
                     # Delete means move to Trash; hard deletion is unsupported.
-                    result = core.trash(alias, operation.message_id)
+                    result = await _run_core_call(
+                        core.trash, alias, operation.message_id
+                    )
                 elif operation.op == "move":
-                    result = core.move(
-                        alias, operation.message_id, operation.destination
+                    result = await _run_core_call(
+                        core.move, alias, operation.message_id, operation.destination
                     )
                 else:
-                    result = core.set_message_flags(
+                    result = await _run_core_call(
+                        core.set_message_flags,
                         alias,
                         [operation.message_id],
                         operation.add_flags,
