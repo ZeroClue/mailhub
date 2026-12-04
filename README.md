@@ -11,6 +11,10 @@ Mailhub is a local, MCP-first personal-operations hub for AI assistants and thei
 - **MCP-first** — stdio MCP server for AI agents (read-only + full modes)
 - **REST API** — localhost-only HTTP server for scripts/CLI
 - **CLI** — `mailhub` (admin) and `mail` (user) commands
+- **Send policy** — deny-by-default recipient allowlist for outbound MailHub sends
+- **Sent copies** — append outgoing messages to the sender's detected Sent folder
+- **IMAP timeouts** — bounded socket operations with a per-account timeout override
+- **Batch REST operations** — search, trash, move, and flag up to 50 operations per request
 
 ## Quick Start
 
@@ -155,9 +159,9 @@ port = 8787
 # ro_token = "..."      # read-only token (auto-generated)
 # full_token = "..."    # full-access token (auto-generated)
 
-[send]
-allowlist = ["*@example.com"]  # glob patterns
-# allow_anywhere = true        # disable allowlist
+[send_policy]
+allowlist = ["*@example.com"]  # recipient patterns; empty denies unless allow_anywhere=true
+# allow_anywhere = true        # explicitly allow any recipient
 
 [gmail]
 client_id = "..."
@@ -183,6 +187,8 @@ imap_username = "user@outlook.com"
 smtp_host = "smtp-mail.outlook.com"
 smtp_port = 587
 auth_method = "oauth2"
+sent_copy = true   # default; set false to skip appending an outgoing SMTP copy
+imap_timeout = 30  # optional IMAP socket timeout in seconds; default is 30
 # Optional when automatic special-folder detection cannot identify it:
 # drafts_folder = "[Gmail]/Drafts"
 # Optional scope override. Default is IMAP.AccessAsUser.All + SMTP.Send + offline_access.
@@ -195,11 +201,81 @@ from the Gmail API and Microsoft Graph scopes. Microsoft requires the delegated
 `IMAP.AccessAsUser.All` permission, which grants read/write IMAP access; sending
 over SMTP also needs `SMTP.Send`. Gmail IMAP uses `https://mail.google.com/`.
 
+## Mail send and batch operations
+
+### `[send_policy]` recipient allowlist
+
+`[send_policy]` gates outbound sends requested through MailHub, including SMTP
+sends from IMAP accounts, the full-mode MCP `mailhub_send` tool, and the REST
+send endpoint. The default policy has an empty allowlist and denies sends. Add
+recipient addresses or glob patterns to `allowlist` in
+`~/.config/mailhub/config.toml`:
+
+```toml
+[send_policy]
+allowlist = ["*@example.com", "alerts@example.net"]
+```
+
+Keep the local config aligned with the canonical account registry at
+`/home/arminm/projects/mailhub-accounts-canonical.toml`. Setting
+`allow_anywhere = true` explicitly disables the recipient restriction.
+
+### Sent copies (`sent_copy`)
+
+After a successful SMTP send, MailHub appends the message to the sender's
+detected Sent folder. Gmail IMAP accounts check for the same `Message-ID` first
+to avoid duplicating the copy Gmail saves automatically. Set `sent_copy = false`
+under an SMTP-backed account table to disable the append for that account; the
+default is `true`. An append failure does not undo or fail delivery: the
+response reports `sent_copy: false`, and the failure reason is written to the
+audit log.
+
+### IMAP socket timeout (`imap_timeout`)
+
+IMAP sockets use a 30-second timeout by default, so a stalled network wait does
+not block indefinitely. A compound operation may make several bounded IMAP
+round trips. Override the timeout in seconds under an individual
+`[accounts.<alias>]` table, for example:
+
+```toml
+[accounts.slow_mailbox]
+provider = "imap"
+capabilities = ["mail"]
+imap_timeout = 45
+```
+
+Timed-out operations fail instead of waiting indefinitely. Connection pooling
+is not implemented; see the [connection-pooling design note](docs/design/connection-pooling.md)
+for the proposal and decisions awaiting review.
+
+### Batch REST endpoint
+
+`POST /accounts/{alias}/batch` accepts 1–50 operations and returns an ordered
+`results` array with a status and result or error for every operation. The
+endpoint requires a full-scope bearer token. Supported operations are search,
+delete-to-Trash, move, and flag; delete never hard-deletes a message.
+
+```json
+{
+  "operations": [
+    {"op": "search", "query": "cloud.co.za", "folder": "INBOX"},
+    {"op": "delete", "message_id": "message-id"},
+    {"op": "move", "message_id": "another-id", "destination": "Archive"},
+    {"op": "flag", "message_id": "third-id", "add_flags": ["\\Flagged"]}
+  ]
+}
+```
+
+Search operations accept `query`, optional `folder` (default `INBOX`), and
+optional integer `max_results`. Delete and move take a `message_id`; move also
+requires `destination`. Flag takes a `message_id` and optional `add_flags` or
+`remove_flags` arrays.
+
 ## Security
 
 - REST server binds **only to 127.0.0.1** (never 0.0.0.0)
 - No hard-delete — only trash/cancel
-- Mutations require `confirm=true` + recipient allowlist
+- Sends require `confirm=true` + recipient allowlist; other mutations require full scope
 - Audit log (`~/.local/state/mailhub/audit.jsonl`) never records tokens/bodies
 - Auth tokens (ro_token, full_token) auto-generated on `mailhub serve` startup
 - Credentials stored with 0600 permissions, atomic writes, fcntl lock
