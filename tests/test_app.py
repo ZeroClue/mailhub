@@ -187,13 +187,17 @@ def mock_core():
 
 
 @pytest.fixture
-def app(mock_core, mock_state_path):
+def app(mock_core, mock_state_path, tmp_path):
     """Create FastAPI app with mocked core."""
     # Set the global core BEFORE creating the app (lifespan runs at startup)
     import mailhub.app
 
     mailhub.app._core = mock_core
-    app = create_app()
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        '[accounts.test_account]\nprovider = "imap"\ncapabilities = ["mail"]\n'
+    )
+    app = create_app(config_file=config_file)
     return app
 
 
@@ -832,6 +836,69 @@ def test_batch_delete(client, mock_core):
     assert response.status_code == 200
     data = response.json()
     assert "results" in data
+
+
+def test_batch_endpoint_returns_per_operation_results(client, mock_core):
+    mock_core.trash.side_effect = CoreError("message not found")
+    response = client.post(
+        "/accounts/test_account/batch",
+        headers={"Authorization": "Bearer full_test"},
+        json={
+            "operations": [
+                {
+                    "op": "search",
+                    "query": "cloud.co.za",
+                    "folder": "INBOX",
+                    "max_results": 20,
+                },
+                {"op": "delete", "message_id": "missing"},
+                {"op": "move", "message_id": "msg1", "destination": "Archive"},
+                {"op": "flag", "message_id": "msg1", "add_flags": ["\\Flagged"]},
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    results = response.json()["results"]
+    assert [result["status"] for result in results] == [
+        "ok",
+        "error",
+        "ok",
+        "ok",
+    ]
+    assert [result["op"] for result in results] == [
+        "search",
+        "delete",
+        "move",
+        "flag",
+    ]
+    assert results[1]["error"] == "message not found"
+    mock_core.search.assert_called_once_with(
+        "test_account", "cloud.co.za", max_results=20, page_token="INBOX"
+    )
+    mock_core.trash.assert_called_once_with("test_account", "missing")
+    mock_core.move.assert_called_once_with("test_account", "msg1", "Archive")
+    mock_core.set_message_flags.assert_called_once_with(
+        "test_account", ["msg1"], ["\\Flagged"], []
+    )
+
+
+def test_batch_endpoint_rejects_more_than_50_operations(client):
+    response = client.post(
+        "/accounts/test_account/batch",
+        headers={"Authorization": "Bearer full_test"},
+        json={"operations": [{"op": "delete", "message_id": "msg1"}] * 51},
+    )
+    assert response.status_code == 422
+
+
+def test_batch_endpoint_requires_full_scope(client):
+    response = client.post(
+        "/accounts/test_account/batch",
+        headers={"Authorization": "Bearer ro_test"},
+        json={"operations": [{"op": "search", "query": "cloud.co.za"}]},
+    )
+    assert response.status_code == 403
 
 
 # ============================================================================

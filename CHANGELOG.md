@@ -1,3 +1,9 @@
+## [0.1.29] - 2026-12-04
+
+### Added
+- **Batch endpoint** — Add `POST /accounts/{alias}/batch` for up to 50 search, delete-to-Trash, move, and flag operations, returning a result for each operation.
+- **Connection pooling design note** — Document a proposed model and open decisions; implementation awaits Armin's review.
+
 ## [0.1.28] - 2026-12-03
 
 ### Added

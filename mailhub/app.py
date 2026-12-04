@@ -7,10 +7,10 @@ import secrets
 import signal
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .config import ConfigError, load_config
 from .core import Core, CoreError
@@ -453,6 +453,61 @@ def create_app(config_file: Path | None = None) -> FastAPI:
         except CoreError as e:
             raise HTTPException(400, str(e))
 
+    @app.post("/accounts/{alias}/batch")
+    async def batch_operations(
+        alias: str,
+        req: BatchRequest,
+        scope: str = Depends(verify_token),
+    ):
+        if scope != "full":
+            raise HTTPException(403, "full scope required for batch operations")
+        core = get_core()
+        if core is None:
+            raise HTTPException(503, "Core not initialized")
+
+        results = []
+        for index, operation in enumerate(req.operations):
+            try:
+                if operation.op == "search":
+                    result = core.search(
+                        alias,
+                        operation.query,
+                        max_results=operation.max_results,
+                        page_token=operation.folder,
+                    )
+                elif operation.op == "delete":
+                    # Delete means move to Trash; hard deletion is unsupported.
+                    result = core.trash(alias, operation.message_id)
+                elif operation.op == "move":
+                    result = core.move(
+                        alias, operation.message_id, operation.destination
+                    )
+                else:
+                    result = core.set_message_flags(
+                        alias,
+                        [operation.message_id],
+                        operation.add_flags,
+                        operation.remove_flags,
+                    )
+                results.append(
+                    {
+                        "index": index,
+                        "op": operation.op,
+                        "status": "ok",
+                        "result": result,
+                    }
+                )
+            except Exception as error:
+                results.append(
+                    {
+                        "index": index,
+                        "op": operation.op,
+                        "status": "error",
+                        "error": str(error),
+                    }
+                )
+        return {"results": results}
+
     return app
 
 
@@ -480,6 +535,44 @@ class MessageFlagsRequest(BaseModel):
 class BatchMoveRequest(BaseModel):
     message_ids: list[str]
     destination: str
+
+
+class BatchSearchOperation(BaseModel):
+    op: Literal["search"]
+    query: str
+    folder: str = "INBOX"
+    max_results: int = Field(default=50, ge=1)
+
+
+class BatchDeleteOperation(BaseModel):
+    op: Literal["delete"]
+    message_id: str
+
+
+class BatchMoveOperation(BaseModel):
+    op: Literal["move"]
+    message_id: str
+    destination: str
+
+
+class BatchFlagOperation(BaseModel):
+    op: Literal["flag"]
+    message_id: str
+    add_flags: list[str] = Field(default_factory=list)
+    remove_flags: list[str] = Field(default_factory=list)
+
+
+BatchOperation = Annotated[
+    BatchSearchOperation
+    | BatchDeleteOperation
+    | BatchMoveOperation
+    | BatchFlagOperation,
+    Field(discriminator="op"),
+]
+
+
+class BatchRequest(BaseModel):
+    operations: list[BatchOperation] = Field(min_length=1, max_length=50)
 
 
 class Attachment(BaseModel):
